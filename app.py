@@ -167,37 +167,36 @@ async def extract_via_ytdlp(video_id: str, is_video: bool) -> Optional[dict]:
     import asyncio
     fmt = "best[ext=mp4]/best" if is_video else "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio"
     cookies_file = get_cookies_file()
-    clients_to_try = ["tv,web_safari,mweb,android_vr", "ios,android", "web"]
-    for pc in clients_to_try:
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "-j",
-            "-f", fmt,
-            "--extractor-args", f"youtube:player_client={pc}",
-            f"https://www.youtube.com/watch?v={video_id}",
-        ]
-        if cookies_file:
-            cmd.extend(["--cookies", cookies_file])
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
-            if proc.returncode == 0 and stdout:
-                info = json.loads(stdout.decode("utf-8", "ignore").splitlines()[0])
-                url = info.get("url")
-                if url:
-                    ext = info.get("ext", "m4a")
-                    mime = "video/mp4" if is_video else ("audio/mp4" if ext == "m4a" else f"audio/{ext}")
-                    clen = int(info.get("filesize") or info.get("filesize_approx") or 0)
-                    ua = (info.get("http_headers") or {}).get("User-Agent", UA_WEB)
-                    return {"url": url, "mime": mime, "clen": clen, "ua": ua, "ts": time.time()}
-        except Exception:
-            continue
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--js-runtimes", "node",
+        "-j",
+        "-f", fmt,
+        "--extractor-args", "youtube:player_client=tv,web,mweb,android_vr",
+        f"https://www.youtube.com/watch?v={video_id}",
+    ]
+    if cookies_file:
+        cmd.extend(["--cookies", cookies_file])
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        if proc.returncode == 0 and stdout:
+            info = json.loads(stdout.decode("utf-8", "ignore").splitlines()[0])
+            url = info.get("url")
+            if url:
+                ext = info.get("ext", "m4a")
+                mime = "video/mp4" if is_video else ("audio/mp4" if ext == "m4a" else f"audio/{ext}")
+                clen = int(info.get("filesize") or info.get("filesize_approx") or 0)
+                ua = (info.get("http_headers") or {}).get("User-Agent", UA_WEB)
+                return {"url": url, "mime": mime, "clen": clen, "ua": ua, "ts": time.time()}
+    except Exception:
+        pass
     return None
 
 
