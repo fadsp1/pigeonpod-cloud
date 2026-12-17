@@ -1,6 +1,6 @@
 {
-  "versionCode": 3,
-  "versionName": "1.3.0",
+  "versionCode": 4,
+  "versionName": "1.3.1",
   "apkUrl": "https://raw.githubusercontent.com/fadsp1/pigeonpod-cloud/main/releases/PigeonPod.apk",
-  "notes": "• Novo tema ✨ Liquid Glass com fundo translúcido luminoso, cartões efeito vidro e desfoque real em diálogos (Android 12+).\n• Alternável em ⚙ Definições entre Liquid Glass e Escuro Clássico."
+  "notes": "• Botão 🔋 Permitir em 2.º plano (evita congelamento do servidor RSS local no HyperOS/Android) + pedido automático na 1.ª abertura.\n• Inclui tema ✨ Liquid Glass."
 }
