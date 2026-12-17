@@ -1,6 +1,6 @@
 {
-  "versionCode": 4,
-  "versionName": "1.3.1",
+  "versionCode": 5,
+  "versionName": "1.3.2",
   "apkUrl": "https://raw.githubusercontent.com/fadsp1/pigeonpod-cloud/main/releases/PigeonPod.apk",
-  "notes": "• Botão 🔋 Permitir em 2.º plano (evita congelamento do servidor RSS local no HyperOS/Android) + pedido automático na 1.ª abertura.\n• Inclui tema ✨ Liquid Glass."
+  "notes": "• Corrigida abertura direta no Pocket Casts Android (pcast:// + abrir app com link copiado).\n• Botão 🔋 Permitir em 2.º plano (evita congelamento no HyperOS/Android).\n• Tema ✨ Liquid Glass."
 }
