@@ -146,6 +146,61 @@ async def call_innertube(client: httpx.AsyncClient, video_id: str, use_visionos:
     return r.json()
 
 
+COOKIES_PATH = os.path.join(DATA_DIR, "cookies.txt")
+
+
+def get_cookies_file() -> Optional[str]:
+    env_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    if env_cookies:
+        try:
+            with open(COOKIES_PATH, "w", encoding="utf-8") as f:
+                f.write(env_cookies)
+            return COOKIES_PATH
+        except Exception:
+            pass
+    if os.path.exists(COOKIES_PATH) and os.path.getsize(COOKIES_PATH) > 20:
+        return COOKIES_PATH
+    return None
+
+
+async def extract_via_ytdlp(video_id: str, is_video: bool) -> Optional[dict]:
+    import asyncio
+    fmt = "best[ext=mp4]/best" if is_video else "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio"
+    cookies_file = get_cookies_file()
+    clients_to_try = ["tv,web_safari,mweb,android_vr", "ios,android", "web"]
+    for pc in clients_to_try:
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "-j",
+            "-f", fmt,
+            "--extractor-args", f"youtube:player_client={pc}",
+            f"https://www.youtube.com/watch?v={video_id}",
+        ]
+        if cookies_file:
+            cmd.extend(["--cookies", cookies_file])
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
+            if proc.returncode == 0 and stdout:
+                info = json.loads(stdout.decode("utf-8", "ignore").splitlines()[0])
+                url = info.get("url")
+                if url:
+                    ext = info.get("ext", "m4a")
+                    mime = "video/mp4" if is_video else ("audio/mp4" if ext == "m4a" else f"audio/{ext}")
+                    clen = int(info.get("filesize") or info.get("filesize_approx") or 0)
+                    ua = (info.get("http_headers") or {}).get("User-Agent", UA_WEB)
+                    return {"url": url, "mime": mime, "clen": clen, "ua": ua, "ts": time.time()}
+        except Exception:
+            continue
+    return None
+
+
 async def extract_stream(video_id: str, is_video: bool) -> dict:
     key = f"{video_id}_{'video' if is_video else 'audio'}"
     cached = _stream_cache.get(key)
@@ -200,7 +255,16 @@ async def extract_stream(video_id: str, is_video: bool) -> dict:
             except Exception:
                 continue
 
-    raise HTTPException(status_code=502, detail=f"Não foi possível extrair stream para {video_id}")
+    # Fallback: yt-dlp (supports YOUTUBE_COOKIES env var or uploaded cookies.txt)
+    yt_res = await extract_via_ytdlp(video_id, is_video)
+    if yt_res:
+        _stream_cache[key] = yt_res
+        return yt_res
+
+    raise HTTPException(
+        status_code=502,
+        detail=f"YouTube bloqueou o IP do servidor para {video_id}. Configura YOUTUBE_COOKIES no Render para desbloquear."
+    )
 
 
 def parse_atom_feed(xml_text: str) -> tuple[dict, list[dict]]:
