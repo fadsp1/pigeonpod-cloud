@@ -1,0 +1,14 @@
+services:
+  pigeonpod:
+    build: .
+    container_name: pigeonpod-cloud
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - pigeonpod_data:/data
+    environment:
+      - DATA_DIR=/data
+
+volumes:
+  pigeonpod_data:

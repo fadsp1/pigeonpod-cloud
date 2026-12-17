@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: pigeonpod-cloud
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATA_DIR
+        value: /tmp/pigeonpod-data
