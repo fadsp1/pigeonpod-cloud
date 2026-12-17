@@ -390,7 +390,7 @@ async def list_feeds(request: Request):
             FROM feeds f ORDER BY f.created_at DESC
         """).fetchall()
     return [
-        {**dict(r), "rss_url": f"{base}/rss/{r['id']}.xml"}
+        {**dict(r), "rss_url": permanent_rss_url(base, r["type"], r["source_id"], r["media_mode"]) if r["type"] in ("channel", "playlist") else f"{base}/rss/{r['id']}.xml"}
         for r in rows
     ]
 
@@ -420,7 +420,13 @@ async def add_feed(req: AddFeedReq, request: Request):
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (feed_id, ep["video_id"], ep["title"], ep["description"], ep["thumbnail_url"], ep["published_at"], ep["duration_sec"]),
             )
-    return {"id": feed_id, "title": feed["title"], "rss_url": f"{get_base_url(request)}/rss/{feed_id}.xml", "episodes": len(eps)}
+    base = get_base_url(request)
+    rss_url = (
+        permanent_rss_url(base, feed["type"], feed["source_id"], feed["media_mode"])
+        if feed["type"] in ("channel", "playlist")
+        else (permanent_rss_url(base, "video", eps[0]["video_id"], feed["media_mode"]) if eps else f"{base}/rss/{feed_id}.xml")
+    )
+    return {"id": feed_id, "title": feed["title"], "rss_url": rss_url, "episodes": len(eps)}
 
 
 @app.get("/api/feeds/{feed_id}")
@@ -430,8 +436,10 @@ async def get_feed_detail(feed_id: int, request: Request):
         if not f:
             raise HTTPException(status_code=404, detail="Feed não encontrado")
         eps = db.execute("SELECT * FROM episodes WHERE feed_id = ? ORDER BY published_at DESC, id DESC", (feed_id,)).fetchall()
+    base = get_base_url(request)
+    rss_url = permanent_rss_url(base, f["type"], f["source_id"], f["media_mode"]) if f["type"] in ("channel", "playlist") else f"{base}/rss/{feed_id}.xml"
     return {
-        "feed": {**dict(f), "rss_url": f"{get_base_url(request)}/rss/{feed_id}.xml"},
+        "feed": {**dict(f), "rss_url": rss_url},
         "episodes": [dict(e) for e in eps],
     }
 
@@ -502,6 +510,122 @@ async def export_opml(request: Request):
     )
 
 
+def permanent_rss_url(base: str, feed_type: str, source_id: str, media_mode: str = "audio") -> str:
+    suffix = "?mode=video" if media_mode == "video" else ""
+    if feed_type == "channel":
+        return f"{base}/rss/channel/{source_id}.xml{suffix}"
+    if feed_type == "playlist":
+        return f"{base}/rss/playlist/{source_id}.xml{suffix}"
+    return f"{base}/rss/video/{source_id}.xml{suffix}"
+
+
+def build_rss_xml(title: str, author: str, description: str, source_url: str, thumbnail_url: str,
+                  self_rss_url: str, base: str, episodes: list[dict], media_mode: str = "audio") -> str:
+    is_video = media_mode == "video"
+    ext = ".mp4" if is_video else ".m4a"
+    mime = "video/mp4" if is_video else "audio/mp4"
+
+    items = []
+    for ep in episodes:
+        media_url = f"{base}/media/{ep['video_id']}{ext}"
+        dur_tag = f"\n      <itunes:duration>{ep['duration_sec']}</itunes:duration>" if ep.get("duration_sec") else ""
+        img_tag = f'\n      <itunes:image href="{xml_esc(ep.get("thumbnail_url", ""))}" />' if ep.get("thumbnail_url") else ""
+        items.append(f"""    <item>
+      <title>{xml_esc(ep["title"])}</title>
+      <link>https://www.youtube.com/watch?v={xml_esc(ep["video_id"])}</link>
+      <guid isPermaLink="false">pigeonpod-{xml_esc(ep["video_id"])}</guid>
+      <pubDate>{to_rfc2822(ep.get("published_at", ""))}</pubDate>
+      <description>{xml_esc(ep.get("description", ""))}</description>
+      <enclosure url="{xml_esc(media_url)}" length="10485760" type="{mime}" />{img_tag}{dur_tag}
+    </item>""")
+
+    cover_tags = ""
+    if thumbnail_url:
+        cover_tags = f"""    <itunes:image href="{xml_esc(thumbnail_url)}" />
+    <image>
+      <url>{xml_esc(thumbnail_url)}</url>
+      <title>{xml_esc(title)}</title>
+      <link>{xml_esc(base)}</link>
+    </image>"""
+
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>{xml_esc(title)}</title>
+    <link>{xml_esc(source_url or base)}</link>
+    <atom:link href="{xml_esc(self_rss_url)}" rel="self" type="application/rss+xml" />
+    <description>{xml_esc(description)}</description>
+    <language>pt-PT</language>
+    <itunes:author>{xml_esc(author or title)}</itunes:author>
+    <itunes:summary>{xml_esc(description)}</itunes:summary>
+    <itunes:explicit>false</itunes:explicit>
+{cover_tags}
+{chr(10).join(items)}
+  </channel>
+</rss>
+"""
+
+
+@app.get("/rss/channel/{channel_id}.xml")
+@app.head("/rss/channel/{channel_id}.xml")
+async def serve_channel_rss(channel_id: str, request: Request, mode: str = "audio"):
+    base = get_base_url(request)
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        r_xml = await client.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}", headers={"User-Agent": UA_WEB}, timeout=15)
+        if r_xml.status_code != 200:
+            raise HTTPException(status_code=404, detail="Canal YouTube não encontrado")
+        feed, eps = parse_atom_feed(r_xml.text)
+        avatar = feed["thumbnail_url"]
+        try:
+            r_page = await client.get(f"https://www.youtube.com/channel/{channel_id}", headers={"User-Agent": UA_WEB}, timeout=10)
+            m_img = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', r_page.text)
+            if m_img:
+                avatar = m_img.group(1)
+        except Exception:
+            pass
+    self_url = permanent_rss_url(base, "channel", channel_id, mode)
+    xml_out = build_rss_xml(feed["title"], feed["author"], feed["description"],
+                            f"https://www.youtube.com/channel/{channel_id}", avatar, self_url, base, eps, mode)
+    return Response(content=xml_out, media_type="application/rss+xml; charset=utf-8")
+
+
+@app.get("/rss/playlist/{playlist_id}.xml")
+@app.head("/rss/playlist/{playlist_id}.xml")
+async def serve_playlist_rss(playlist_id: str, request: Request, mode: str = "audio"):
+    base = get_base_url(request)
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        r_xml = await client.get(f"https://www.youtube.com/feeds/videos.xml?playlist_id={playlist_id}", headers={"User-Agent": UA_WEB}, timeout=15)
+        if r_xml.status_code != 200:
+            raise HTTPException(status_code=404, detail="Playlist YouTube não encontrada")
+        feed, eps = parse_atom_feed(r_xml.text)
+    self_url = permanent_rss_url(base, "playlist", playlist_id, mode)
+    xml_out = build_rss_xml(feed["title"], feed["author"], feed["description"],
+                            f"https://www.youtube.com/playlist?list={playlist_id}", feed["thumbnail_url"], self_url, base, eps, mode)
+    return Response(content=xml_out, media_type="application/rss+xml; charset=utf-8")
+
+
+@app.get("/rss/video/{video_id}.xml")
+@app.head("/rss/video/{video_id}.xml")
+async def serve_video_rss(video_id: str, request: Request, mode: str = "audio"):
+    base = get_base_url(request)
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        data = await call_innertube(client, video_id, use_visionos=True)
+    vd = data.get("videoDetails") or {}
+    thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    ep = {
+        "video_id": video_id,
+        "title": vd.get("title", video_id),
+        "description": vd.get("shortDescription", ""),
+        "thumbnail_url": thumb,
+        "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_sec": int(vd.get("lengthSeconds") or 0),
+    }
+    self_url = permanent_rss_url(base, "video", video_id, mode)
+    xml_out = build_rss_xml(ep["title"], vd.get("author", "YouTube"), ep["description"],
+                            f"https://www.youtube.com/watch?v={video_id}", thumb, self_url, base, [ep], mode)
+    return Response(content=xml_out, media_type="application/rss+xml; charset=utf-8")
+
+
 @app.get("/rss/{feed_id}.xml")
 @app.head("/rss/{feed_id}.xml")
 async def serve_rss(feed_id: int, request: Request):
@@ -510,7 +634,6 @@ async def serve_rss(feed_id: int, request: Request):
     if not f:
         raise HTTPException(status_code=404, detail="Feed não encontrado")
 
-    # Auto-sync when Pocket Casts / Podcast Addict polls the RSS feed (every 5 min)
     if f["type"] != "singles" and (time.time() - f["last_synced_at"]) > 300:
         try:
             await sync_feed_by_row(f)
@@ -522,49 +645,10 @@ async def serve_rss(feed_id: int, request: Request):
         eps = db.execute("SELECT * FROM episodes WHERE feed_id = ? ORDER BY published_at DESC, id DESC", (feed_id,)).fetchall()
 
     base = get_base_url(request)
-    is_video = f["media_mode"] == "video"
-    ext = ".mp4" if is_video else ".m4a"
-    mime = "video/mp4" if is_video else "audio/mp4"
-
-    items = []
-    for ep in eps:
-        media_url = f"{base}/media/{ep['video_id']}{ext}"
-        dur_tag = f"\n      <itunes:duration>{ep['duration_sec']}</itunes:duration>" if ep["duration_sec"] else ""
-        img_tag = f'\n      <itunes:image href="{xml_esc(ep["thumbnail_url"])}" />' if ep["thumbnail_url"] else ""
-        items.append(f"""    <item>
-      <title>{xml_esc(ep["title"])}</title>
-      <link>https://www.youtube.com/watch?v={xml_esc(ep["video_id"])}</link>
-      <guid isPermaLink="false">pigeonpod-{feed_id}-{xml_esc(ep["video_id"])}</guid>
-      <pubDate>{to_rfc2822(ep["published_at"])}</pubDate>
-      <description>{xml_esc(ep["description"])}</description>
-      <enclosure url="{xml_esc(media_url)}" length="10485760" type="{mime}" />{img_tag}{dur_tag}
-    </item>""")
-
-    cover_tags = ""
-    if f["thumbnail_url"]:
-        cover_tags = f"""    <itunes:image href="{xml_esc(f["thumbnail_url"])}" />
-    <image>
-      <url>{xml_esc(f["thumbnail_url"])}</url>
-      <title>{xml_esc(f["title"])}</title>
-      <link>{xml_esc(base)}</link>
-    </image>"""
-
-    xml_out = f"""<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom">
-  <channel>
-    <title>{xml_esc(f["title"])}</title>
-    <link>{xml_esc(f["source_url"] or base)}</link>
-    <atom:link href="{xml_esc(base)}/rss/{feed_id}.xml" rel="self" type="application/rss+xml" />
-    <description>{xml_esc(f["description"])}</description>
-    <language>pt-PT</language>
-    <itunes:author>{xml_esc(f["author"] or f["title"])}</itunes:author>
-    <itunes:summary>{xml_esc(f["description"])}</itunes:summary>
-    <itunes:explicit>false</itunes:explicit>
-{cover_tags}
-{chr(10).join(items)}
-  </channel>
-</rss>
-"""
+    xml_out = build_rss_xml(
+        f["title"], f["author"], f["description"], f["source_url"] or base,
+        f["thumbnail_url"], f"{base}/rss/{feed_id}.xml", base, [dict(e) for e in eps], f["media_mode"]
+    )
     return Response(content=xml_out, media_type="application/rss+xml; charset=utf-8")
 
 
